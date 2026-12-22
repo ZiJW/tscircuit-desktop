@@ -2,7 +2,7 @@ import type { EnvironmentId } from "@t3tools/contracts";
 import { useEffect, useState } from "react";
 
 import { keepUnchangedFiles } from "./CircuitPanel";
-import { type LoadedProject, loadProjectFsMap } from "./projectFsMap";
+import { type LoadedProject, loadProjectFsMap, pickEntryFile } from "./projectFsMap";
 
 const REFRESH_INTERVAL_MS = 3_000;
 /** Larger projects refresh on focus and after agent work, not on a timer. */
@@ -80,5 +80,13 @@ export function useProjectFiles(input: {
     };
   }, [environmentId, cwd, workspaceMutationId, visible, pollForEdits, requested]);
 
-  return state.status === "ready" && state.requested !== requested ? { status: "loading" } : state;
+  if (state.status !== "ready" || state.requested === requested) return state;
+
+  // Opening estimate details makes the implicit entry explicit. Keep the viewer
+  // mounted for that same board so the completed estimate survives the switch.
+  if (!state.project.truncated) {
+    const entry = pickEntryFile(state.project.fsMap);
+    if (entry !== null && (state.requested ?? entry) === (requested ?? entry)) return state;
+  }
+  return { status: "loading" };
 }
