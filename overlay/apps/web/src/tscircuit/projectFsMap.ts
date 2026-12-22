@@ -51,12 +51,16 @@ const ENTRY_FILE_NAMES = ["index.tsx", "index.circuit.tsx", "main.tsx", "main.ci
 
 /** The file to render when the user has not picked one. */
 export function pickEntryFile(fsMap: ProjectFsMap): string | null {
-  return entryFromPaths(Object.keys(fsMap), fsMap[CONFIG_PATH]);
+  const paths = Object.keys(fsMap);
+  return configuredEntry(paths, fsMap[CONFIG_PATH]) ?? defaultEntry(paths);
 }
 
-function entryFromPaths(paths: readonly string[], config: string | undefined): string | null {
+function configuredEntry(paths: readonly string[], config: string | undefined): string | null {
   const configured = readConfiguredEntrypoint(config);
-  if (configured !== null && paths.includes(configured)) return configured;
+  return configured !== null && paths.includes(configured) ? configured : null;
+}
+
+function defaultEntry(paths: readonly string[]): string | null {
   for (const name of ENTRY_FILE_NAMES) {
     if (paths.includes(name)) return name;
   }
@@ -94,13 +98,18 @@ export function pickFileToOrder(input: {
   readonly chosen: string | null;
   /** Undefined when the Circuit tab shows the entry file, null with no Circuit tab. */
   readonly circuitTabFile: string | undefined | null;
+  readonly previewEntry?: string | undefined;
 }): string | null {
-  const { fsMap, chosen, circuitTabFile } = input;
+  const { fsMap, previewEntry } = input;
+  const chosen = input.chosen?.replaceAll("\\", "/") ?? null;
+  const circuitTabFile = input.circuitTabFile?.replaceAll("\\", "/") ?? input.circuitTabFile;
   if (chosen !== null && chosen in fsMap) return chosen;
+  // A listed but oversized selection must not silently become another board.
+  if (previewEntry !== undefined && !Object.hasOwn(fsMap, previewEntry)) return null;
   if (circuitTabFile !== null) {
     return circuitTabFile !== undefined && circuitTabFile in fsMap
       ? circuitTabFile
-      : pickEntryFile(fsMap);
+      : (previewEntry ?? pickEntryFile(fsMap));
   }
   const candidates = circuitFileCandidates(fsMap);
   return candidates.length === 1 ? (candidates[0] ?? null) : null;
@@ -230,12 +239,9 @@ export async function readProject(
 
   // Pick from the full listing. A folder of imports can otherwise fill the preview before
   // either the project config or the board the user opened is read.
-  const config =
-    requested === undefined && filePaths.includes(CONFIG_PATH)
-      ? await reader.read(CONFIG_PATH)
-      : undefined;
-  const entry =
-    requested ?? entryFromPaths(filePaths, config?.truncated ? undefined : config?.contents);
+  const config = filePaths.includes(CONFIG_PATH) ? await reader.read(CONFIG_PATH) : undefined;
+  const configured = configuredEntry(filePaths, config?.truncated ? undefined : config?.contents);
+  const entry = requested ?? configured ?? defaultEntry(filePaths);
 
   const readFiles = async (
     paths: ReadonlyArray<string>,
@@ -274,10 +280,15 @@ export async function readProject(
   const fsMap: ProjectFsMap = {};
   let totalBytes = 0;
   let previewEntry: string | undefined;
-  const priority = [entry, CONFIG_PATH].filter(
+  // Keep the original order for a config that would not change the preview's entry.
+  // Giving it a reserved slot can otherwise evict an import from a working board.
+  const sorted = filePaths.toSorted();
+  const needsConfig =
+    configured !== null && configured !== defaultEntry(sorted.slice(0, MAX_FILES));
+  const priority = [entry, needsConfig ? CONFIG_PATH : null].filter(
     (path): path is string => path !== null && filePaths.includes(path),
   );
-  const wanted = [...new Set([...priority, ...filePaths.toSorted()])].slice(0, MAX_FILES);
+  const wanted = [...new Set([...priority, ...sorted])].slice(0, MAX_FILES);
   if (wanted.length < filePaths.length) truncated = true;
 
   await readFiles(

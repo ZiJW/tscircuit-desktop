@@ -146,6 +146,31 @@ describe("reading a project within the preview limits", () => {
     expect(Object.keys(project.fsMap)).toHaveLength(200);
   });
 
+  it("keeps an existing import when the config repeats the normal entry file", async () => {
+    const files = {
+      ...Object.fromEntries(Array.from({ length: 198 }, (_, i) => [`a${i}.ts`, "export {}"])),
+      "index.tsx": 'import { value } from "./s.ts"; export default () => value',
+      "s.ts": 'export const value = "47k"',
+      "tscircuit.config.json": JSON.stringify({ mainEntrypoint: "./index.tsx" }),
+    };
+    const project = await readProject(readerOf(files));
+    expect(project.fsMap["s.ts"]).toBe(files["s.ts"]);
+    expect(project.fsMap["index.tsx"]).toBe(files["index.tsx"]);
+    expect(Object.keys(project.fsMap)).toHaveLength(200);
+  });
+
+  it("does not give an unrelated config the remaining byte budget before imports", async () => {
+    const files = {
+      "a.ts": "export default 42",
+      "index.tsx": 'import value from "./a.ts"; export default () => value',
+      "tscircuit.config.json": "{}".padEnd(1_999_940, " "),
+    };
+    const project = await readProject(readerOf(files));
+    expect(project.fsMap["a.ts"]).toBe(files["a.ts"]);
+    expect(project.fsMap["tscircuit.config.json"]).toBeUndefined();
+    expect(project.truncated).toBe(true);
+  });
+
   it("does not let an explicit selection bring ignored files into the preview", async () => {
     const project = await readProject(
       readerOf({ "index.tsx": "board", "ignored.tsx": "part" }, { ignored: ["ignored.tsx"] }),
