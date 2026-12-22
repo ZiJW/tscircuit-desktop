@@ -11,6 +11,8 @@ export type ProjectFsMap = Record<string, string>;
 
 export interface LoadedProject {
   readonly fsMap: ProjectFsMap;
+  /** The circuit selected before applying the preview limits, even if it did not fit. */
+  readonly previewEntry?: string | undefined;
   /** True when the project was too large to send whole. */
   readonly truncated: boolean;
   /**
@@ -44,23 +46,28 @@ export const shouldWalkDirectory = (path: string): boolean => {
 export const isProjectSourceFile = (path: string): boolean =>
   SOURCE_FILE.test(path) && !LOCK_FILE.test(path) && !baseName(path).startsWith(".");
 
+const CONFIG_PATH = "tscircuit.config.json";
 const ENTRY_FILE_NAMES = ["index.tsx", "index.circuit.tsx", "main.tsx", "main.circuit.tsx"];
 
 /** The file to render when the user has not picked one. */
 export function pickEntryFile(fsMap: ProjectFsMap): string | null {
-  const configured = readConfiguredEntrypoint(fsMap["tscircuit.config.json"]);
-  if (configured !== null && configured in fsMap) return configured;
+  return entryFromPaths(Object.keys(fsMap), fsMap[CONFIG_PATH]);
+}
+
+function entryFromPaths(paths: readonly string[], config: string | undefined): string | null {
+  const configured = readConfiguredEntrypoint(config);
+  if (configured !== null && paths.includes(configured)) return configured;
   for (const name of ENTRY_FILE_NAMES) {
-    if (name in fsMap) return name;
+    if (paths.includes(name)) return name;
   }
-  const circuits = tsxFiles(fsMap);
+  const circuits = tsxFiles(paths);
   return circuits.find((path) => /\.circuit\.tsx$/i.test(path)) ?? circuits[0] ?? null;
 }
 
 /** Shallowest first, then by name. */
-function tsxFiles(fsMap: ProjectFsMap): string[] {
+function tsxFiles(paths: readonly string[]): string[] {
   const depth = (path: string) => path.split("/").length;
-  return Object.keys(fsMap)
+  return paths
     .filter((path) => /\.tsx$/i.test(path))
     .toSorted((a, b) => depth(a) - depth(b) || a.localeCompare(b));
 }
@@ -72,7 +79,9 @@ const isImportedPart = (path: string) => IMPORTS_DIRECTORY.test(path);
 /** The files that may hold a circuit to order, the project's entry file first. */
 export function circuitFileCandidates(fsMap: ProjectFsMap): string[] {
   const entry = pickEntryFile(fsMap);
-  const others = tsxFiles(fsMap).filter((path) => path !== entry && !isImportedPart(path));
+  const others = tsxFiles(Object.keys(fsMap)).filter(
+    (path) => path !== entry && !isImportedPart(path),
+  );
   return entry === null || isImportedPart(entry) ? others : [entry, ...others];
 }
 
@@ -141,9 +150,10 @@ export function loadProjectFsMap(
   environmentId: EnvironmentId,
   cwd: string,
   signal: AbortSignal,
+  requested?: string,
 ): Promise<LoadedProject> {
   const query = { ...QUERY_OPTIONS, signal };
-  return readProject({
+  const reader: ProjectReader = {
     list: async (directoryPath) => {
       const listing = await executeAtomQuery(
         appAtomRegistry,
@@ -161,11 +171,15 @@ export function loadProjectFsMap(
       );
       return file._tag === "Success" ? file.value : null;
     },
-  });
+  };
+  return readProject(reader, requested);
 }
 
 /** The files the viewer is sent, and the ones `tsci build` hashes, which are not quite the same. */
-export async function readProject(reader: ProjectReader): Promise<LoadedProject> {
+export async function readProject(
+  reader: ProjectReader,
+  requested?: string,
+): Promise<LoadedProject> {
   const filePaths: string[] = [];
   const hashedPaths: string[] = [];
   let truncated = false;
@@ -214,6 +228,15 @@ export async function readProject(reader: ProjectReader): Promise<LoadedProject>
   }
   if (directories.length > 0) hashable = false;
 
+  // Pick from the full listing. A folder of imports can otherwise fill the preview before
+  // either the project config or the board the user opened is read.
+  const config =
+    requested === undefined && filePaths.includes(CONFIG_PATH)
+      ? await reader.read(CONFIG_PATH)
+      : undefined;
+  const entry =
+    requested ?? entryFromPaths(filePaths, config?.truncated ? undefined : config?.contents);
+
   const readFiles = async (
     paths: ReadonlyArray<string>,
     onFile: OnFile,
@@ -221,7 +244,11 @@ export async function readProject(reader: ProjectReader): Promise<LoadedProject>
   ) => {
     for (let start = 0; start < paths.length && keepGoing(); start += READ_BATCH_SIZE) {
       const batch = paths.slice(start, start + READ_BATCH_SIZE);
-      const files = await Promise.all(batch.map((relativePath) => reader.read(relativePath)));
+      const files = await Promise.all(
+        batch.map((path) =>
+          path === CONFIG_PATH && config !== undefined ? config : reader.read(path),
+        ),
+      );
       for (const [index, file] of files.entries()) {
         const path = batch[index];
         if (path !== undefined) onFile(path, file);
@@ -246,7 +273,11 @@ export async function readProject(reader: ProjectReader): Promise<LoadedProject>
 
   const fsMap: ProjectFsMap = {};
   let totalBytes = 0;
-  const wanted = filePaths.toSorted().slice(0, MAX_FILES);
+  let previewEntry: string | undefined;
+  const priority = [entry, CONFIG_PATH].filter(
+    (path): path is string => path !== null && filePaths.includes(path),
+  );
+  const wanted = [...new Set([...priority, ...filePaths.toSorted()])].slice(0, MAX_FILES);
   if (wanted.length < filePaths.length) truncated = true;
 
   await readFiles(
@@ -254,6 +285,7 @@ export async function readProject(reader: ProjectReader): Promise<LoadedProject>
     (path, file) => {
       keepForHash(path, file);
       if (file === null || file.exists === false) return;
+      if (path === entry) previewEntry = path;
       if (file.truncated || totalBytes + file.byteLength > MAX_TOTAL_BYTES) {
         truncated = true;
         return;
@@ -270,7 +302,7 @@ export async function readProject(reader: ProjectReader): Promise<LoadedProject>
     () => hashable,
   );
 
-  return { fsMap, truncated, hashedFiles: hashable ? hashedFiles : null };
+  return { fsMap, previewEntry, truncated, hashedFiles: hashable ? hashedFiles : null };
 }
 
 /** The text of a build's Circuit JSON, or null when there is none that can be read whole. */

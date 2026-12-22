@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import { expectedBuild, isBuildOfSources } from "../../src/tscircuit/builtCircuit";
 import { type ProjectReader, readProject } from "../../src/tscircuit/projectFsMap";
@@ -104,6 +104,82 @@ describe("the build expected of a file", () => {
     const files = { ...PROJECT, "main-board.tsx": "export default () => <board />\n" };
     expect(expectedBuild("main-board.circuit.tsx", files)).toBeNull();
     expect(expectedBuild("lid-board.circuit.tsx", files)).not.toBeNull();
+  });
+});
+
+describe("reading a project within the preview limits", () => {
+  const helpers = Object.fromEntries(
+    Array.from({ length: 200 }, (_, i) => [`a${i}.ts`, "export {}"]),
+  );
+  const config = JSON.stringify({ mainEntrypoint: "./z/board.tsx" });
+
+  it("keeps the configured board and config ahead of alphabetically earlier files", async () => {
+    const files = {
+      ...helpers,
+      "index.tsx": "fallback",
+      "tscircuit.config.json": config,
+      "z/board.tsx": "board",
+    };
+    const reader = readerOf(files);
+    const read = vi.spyOn(reader, "read");
+    const project = await readProject(reader);
+    expect(read).toHaveBeenCalledTimes(Object.keys(files).length);
+    expect(project.fsMap["z/board.tsx"]).toBe("board");
+    expect(project.fsMap["tscircuit.config.json"]).toBe(config);
+    expect(Object.keys(project.fsMap)).toHaveLength(200);
+    expect(project.truncated).toBe(true);
+    expect(project.hashedFiles).toEqual(files);
+  });
+
+  it("keeps the opened file even when the project has a different default", async () => {
+    const project = await readProject(
+      readerOf({
+        ...helpers,
+        "tscircuit.config.json": config,
+        "z/board.tsx": "board",
+        "z/other.tsx": "selected",
+      }),
+      "z/other.tsx",
+    );
+    expect(project.fsMap["z/other.tsx"]).toBe("selected");
+    expect(project.fsMap["tscircuit.config.json"]).toBe(config);
+    expect(Object.keys(project.fsMap)).toHaveLength(200);
+  });
+
+  it("does not let an explicit selection bring ignored files into the preview", async () => {
+    const project = await readProject(
+      readerOf({ "index.tsx": "board", "ignored.tsx": "part" }, { ignored: ["ignored.tsx"] }),
+      "ignored.tsx",
+    );
+    expect(project.fsMap).toEqual({ "index.tsx": "board" });
+    expect(project.previewEntry).toBeUndefined();
+    expect(project.truncated).toBe(false);
+  });
+
+  it("reserves bytes for the entry file before filling the remaining space", async () => {
+    const files = {
+      "a.json": "x".repeat(1_999_990),
+      "index.tsx": "export default () => null",
+      "lib.ts": "export {}",
+    };
+    const project = await readProject(readerOf(files));
+    expect(project.fsMap["index.tsx"]).toBe(files["index.tsx"]);
+    expect(project.fsMap["lib.ts"]).toBe(files["lib.ts"]);
+    expect(project.fsMap["a.json"]).toBeUndefined();
+    expect(project.truncated).toBe(true);
+  });
+
+  it("remembers an oversized configured entry instead of switching to a different board", async () => {
+    const project = await readProject(
+      readerOf({
+        "index.tsx": "fallback",
+        "tscircuit.config.json": config,
+        "z/board.tsx": "x".repeat(2_000_001),
+      }),
+    );
+    expect(project.previewEntry).toBe("z/board.tsx");
+    expect(project.fsMap["z/board.tsx"]).toBeUndefined();
+    expect(project.truncated).toBe(true);
   });
 });
 
