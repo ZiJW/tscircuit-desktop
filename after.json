@@ -1,0 +1,9 @@
+{
+  "provided": 203,
+  "kept": 200,
+  "configPresent": true,
+  "truncated": true,
+  "defaultCircuit": "z-divider.tsx",
+  "explicitCircuitPresent": true,
+  "hashInputs": 203
+}

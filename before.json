@@ -1,0 +1,9 @@
+{
+  "provided": 203,
+  "kept": 200,
+  "configPresent": false,
+  "truncated": true,
+  "defaultCircuit": "a-old.tsx",
+  "explicitCircuitPresent": false,
+  "hashInputs": 203
+}
